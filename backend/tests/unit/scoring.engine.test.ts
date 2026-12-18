@@ -36,5 +36,15 @@ describe('Intake Scoring Engine', () => {
     const result = engine.calculateScore(responses);
     expect(result.score).toBe(11);
     expect(result.band).toBe('high');
+    expect(result.safetyTriggered).toBe(false);
+  });
+
+  it('triggers safety crisis directly when safety question has score > 0', () => {
+    const result = engine.calculateScore([
+      { questionId: 'mood', score: 0 },
+      { questionId: 'safety', score: 1, isSafetyQuestion: true }
+    ]);
+    expect(result.safetyTriggered).toBe(true);
+    expect(result.band).toBe('high');
   });
 });

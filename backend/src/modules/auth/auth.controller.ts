@@ -6,7 +6,17 @@ export class AuthController {
     try {
       const { email } = req.body;
       const result = await AuthService.requestEmailVerification(email);
-      res.status(200).json({ status: 'success', data: result });
+      res.status(200).json({ status: 'success', data: result, request_id: req.requestId });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  public static async verifyVerification(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { email, token } = req.body;
+      const result = await AuthService.verifyEmailVerification(email, token);
+      res.status(200).json({ status: 'success', data: result, request_id: req.requestId });
     } catch (err) {
       next(err);
     }
@@ -18,7 +28,8 @@ export class AuthController {
         status: 'success',
         data: {
           user: req.user
-        }
+        },
+        request_id: req.requestId
       });
     } catch (err) {
       next(err);

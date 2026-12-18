@@ -1,165 +1,74 @@
 # Mind Safe Speak Free — API Specification (v1)
 
-Base URL: `/v1`
+> **Prototype Maturity Notice**: MSSF is a safety-minded prototype. Helpline numbers and crisis wording require counsellor review and verification before any real student uses the app.
 
-All responses follow the standard JSON envelope:
-```json
-{
-  "status": "success" | "error",
-  "data": { ... },
-  "code": "ERROR_CODE",
-  "message": "Human readable summary",
-  "requestId": "uuid"
-}
-```
+Base URL: `/v1` (plus public `GET /health`)
+
+All responses carry `request_id`.
+All errors use **RFC 7807 `application/problem+json`** with stable codes:
+`AUTH_REQUIRED` (401), `GUIDELINES_REQUIRED` (403), `MUTED` (403), `FORBIDDEN` (403), `NOT_FOUND` (404), `CONFLICT` / `DUPLICATE_REPORT` / `ALIAS_TAKEN` / `PROFILE_ALREADY_EXISTS` (409), `MESSAGE_BLOCKED` (422), `VALIDATION_FAILED` (422), `CRISIS_INTERVENTION_ACTIVE` (422), `RATE_LIMITED` (429), `AI_UNAVAILABLE` (503).
 
 ---
 
-## 1. Authentication (`/v1/auth`)
+## Endpoints
+
+### `GET /health`
+Public liveness check. Returns `{ status: 'ok', service, timestamp, request_id }`.
+
+### `GET /v1/config`
+Returns prototype helpline list (`verifiedForRelease: false` until counsellor/release verification, with client bundled fallback assumption), `ruleset_versions`, and `feature_flags`.
 
 ### `POST /v1/auth/send-verification`
-Sends a one-time login link / OTP to a verified college email address.
-- **Rate Limit**: 10 requests / 15 minutes.
-- **Request Body**:
-  ```json
-  {
-    "email": "student@college.edu.in"
-  }
-  ```
-- **Validation**: Enforces college domain allowlist (`ALLOWED_COLLEGE_DOMAINS`).
+Sends college-email OTP via Supabase Auth (`5/hour` per email and per IP). Enforces `allowed_domains` + `ALLOWED_COLLEGE_DOMAINS`.
 
-### `GET /v1/auth/session`
-Returns authenticated student context and role.
-- **Headers**: `Authorization: Bearer <supabase_jwt>`
+### `GET /v1/alias/suggest`
+Returns random alias suggestions (`{ alias, suggestions, request_id }`), checking uniqueness against `profiles` when database is reachable.
 
----
+### `POST /v1/profile`
+Authenticated (`Bearer <supabase_jwt>`). Creates profile (`alias`, `avatar_key`, `companion_key`, `mascot`) **once per user** (`409 PROFILE_ALREADY_EXISTS` if already created, `409 ALIAS_TAKEN` on duplicate alias).
 
-## 2. User & Identity (`/v1/users`)
+### `POST /v1/guidelines/accept`
+Authenticated. Records community guidelines acceptance in `guideline_acceptances` and updates `profiles.guidelines_accepted_at`. Required before entering or reading/posting in rooms.
 
-### `GET /v1/users/me`
-Retrieves the student's anonymous profile (alias, mascot, mute status).
-- **Headers**: `Authorization: Bearer <jwt>`
-
-### `POST /v1/users/generate-alias`
-Generates an adorable, random anonymous alias (e.g., "Gentle Otter 418").
-- **Public**: No auth required.
-
-### `PATCH /v1/users/me/mascot`
-Switches the active companion mascot.
-- **Body**: `{ "mascot": "capybara" }`
-
----
-
-## 3. Onboarding (`/v1/onboarding`)
-
-### `POST /v1/onboarding/complete`
-Creates the anonymous identity and records community guideline agreement.
-- **Body**:
-  ```json
-  {
-    "alias": "Quiet Willow 892",
-    "mascot": "otter",
-    "guidelineAccepted": true
-  }
-  ```
-
----
-
-## 4. Emotional Intake (`/v1/intake`)
-
-### `POST /v1/intake/submit`
-Evaluates student mood responses through the rule-based scoring engine.
-- **Privacy Rule**: Individual question scores are NEVER stored in the database. Only the resulting triage band and timestamp are persisted.
-- **Response**:
-  ```json
-  {
-    "band": "moderate",
-    "score": 6,
-    "suggestedAction": "guided_breathing"
-  }
-  ```
-
----
-
-## 5. Community Rooms (`/v1/rooms`)
+### `POST /v1/intake`
+Authenticated. Deterministic scoring over tap answers (`low`, `moderate`, `high`).
+- **Non-storage invariant**: Individual answers are NEVER persisted; only `band` and `evaluated_at` are stored in `intake_results`.
+- **Safety risk**: Any risk answer (`score > 0` on safety question) returns `{ crisis: true, level: 'high', screen: 'crisis', message_key: 'crisis_default', ... }` and logs `crisis_events` without text.
 
 ### `GET /v1/rooms`
-Lists active official rooms (`calm-waves`, `study-lamp`, `campfire-night`, `quiet-forest`).
+Lists the 4 seeded rooms (`Calm Waves`, `Study Lamp`, `Campfire Night`, `Quiet Forest`) with `theme_key` (`calm_waves`, `study_lamp`, `campfire_night`, `quiet_forest`).
 
-### `GET /v1/rooms/:roomId`
-Returns room metadata and atmosphere details.
+### `GET /v1/rooms/:id/messages`
+Authenticated + **requires guidelines acceptance**. Returns visible (`moderation_status = 'pass'`) messages paginated by `limit` and `before`. Never exposes email or real identity.
 
-### `POST /v1/rooms/:roomId/join`
-Enrolls student into the room membership roster.
+### `POST /v1/rooms/:id/messages`
+Authenticated + **requires guidelines acceptance** + rate limit (`15/min/user`).
+- Enforces mute status (`403 MUTED`) and removal status (`403 ACCOUNT_REMOVED`).
+- Idempotent via `(sender_id, client_msg_id)`.
+- Runs deterministic crisis check (skips storage and logs `crisis_events` without text if critical).
+- Runs server-side `PolitenessEngine`: `blocked` triggers a strike and returns `422 MESSAGE_BLOCKED` without inserting; `hold` inserts with `moderation_status = 'hold'` (never broadcast via Realtime RLS); `pass` inserts and broadcasts via Supabase Realtime.
 
----
-
-## 6. Realtime Messaging (`/v1/rooms/:roomId/messages`)
-
-### `GET /v1/rooms/:roomId/messages`
-Retrieves moderated message history with pagination.
-- **Query**: `?limit=50&before=2026-11-23T20:00:00Z`
-
-### `POST /v1/rooms/:roomId/messages`
-Sends a message into the room.
-- **Pipeline**:
-  1. Verify account is not muted.
-  2. Deterministic crisis check. If critical, triggers safety interception.
-  3. Server-side politeness check (`PolitenessEngine`).
-  4. Stores message with `moderation_status = 'pass' | 'hold'`.
-  5. Supabase Realtime broadcasts to connected students.
-
----
-
-## 7. Moderation & Reporting (`/v1/moderation`)
-
-### `POST /v1/moderation/report`
-Submits an anonymous message report.
-- **Body**: `{ "messageId": "uuid", "reason": "harassment", "details": "optional" }`
-
-### `GET /v1/moderation/queue`
-Moderator/Admin only: Retrieves flagged messages awaiting action.
-
-### `POST /v1/moderation/queue/:reportId/action`
-Moderator/Admin only: Applies warning, 24h mute, ban, or dismisses report.
-
----
-
-## 8. AI Companion (`/v1/companion`)
+### `POST /v1/messages/:id/report`
+Authenticated + rate limit (`10/hr/user`). Enforces **one report per user per message** (`409 DUPLICATE_REPORT`).
 
 ### `POST /v1/companion/chat`
-Interacts with the AI companion guide (Mellow, Clover, or Juno).
-- **Rate Limit**: 20 requests / minute.
-- **Body**:
-  ```json
-  {
-    "message": "I feel so overwhelmed with finals.",
-    "profile": "mellow",
-    "history": []
-  }
-  ```
-- **Validation**:
-  - Deterministic crisis check before model invocation.
-  - Max 150 words response limit enforced by `OutputValidator`.
-  - Non-clinical, warm tone guardrails.
-  - Allowed tools: `start_breathing`, `open_journal`, `suggest_room`, `offer_volunteer`.
+Authenticated + rate limits (`8/min/user` and `40/hr/user`). Runs the 6-step pipeline:
+1. Input guard (length, language, prompt-injection delimiting)
+2. Deterministic crisis check + optional classifier (can only raise level). If crisis: skips LLM, logs `crisis_events` without text, returns `{ crisis: true, level: 'high', screen: 'crisis', message_key: 'crisis_default', helplines, request_id }`.
+3. Context builder (last 10 turns from client + latest `intake_results.band`)
+4. Generator (`Generator` interface, 10s timeout, 1 retry, max 150 words, JSON output)
+5. Output validator (schema, <= 150 words, banned medical/harmful content, allowed tool: `start_breathing | open_journal | suggest_room | offer_volunteer`)
+6. Tool executor (`offer_volunteer` always `requiresConfirmation: true`)
+- On double failure or unavailability, returns typed canned fallback (`fallback_used: true`).
+- Stores privacy-preserving `companion_traces` metadata only (never message text or transcripts).
 
----
+### `POST /v1/crisis/alert`
+Authenticated + rate limit (`3/hr/user` — never disables access to helpline buttons). Requires `confirmed: true`. Location (`lat`, `lng`) is stored ONLY when `consent_location: true`.
 
-## 9. Crisis Safety (`/v1/crisis`)
+### `DELETE /v1/me`
+Authenticated. Deletes user's server-side records (`messages`, `profiles`, `intake_results`, `crisis_alerts`, `user_strikes`, `guideline_acceptances`, `room_memberships`, `user_preferences`, `companion_traces`, `message_reports`), nullifies `crisis_events.user_id`, and deletes the associated Supabase Auth identity via `supabaseAdmin.auth.admin.deleteUser(userId)`.
 
-### `GET /v1/crisis/resources`
-Returns 24/7 verified emergency helplines in India (Tele-MANAS, Vandrevala, Kiran, 112).
-
-### `POST /v1/crisis/evaluate`
-Direct deterministic safety evaluation endpoint for client forms.
-
----
-
-## 10. Account Privacy (`/v1/account`)
-
-### `DELETE /v1/account/me`
-Performs complete privacy-first account erasure:
-- Deletes user profile, preferences, and guideline records.
-- Anonymizes previously sent public messages to "Former Student".
-- Deletes user identity from Supabase Auth.
+### `GET /v1/mod/queue` & `POST /v1/mod/actions`
+Moderator/admin only (`403 FORBIDDEN` for students).
+- `GET /v1/mod/queue`: returns pending reports and held messages.
+- `POST /v1/mod/actions`: records audited `moderation_actions` row (reason required for non-dismiss actions) and applies documented Strike Policy: Strike 1 warning, Strike 2 24-hour mute, Strike 3 removal pending moderator review.

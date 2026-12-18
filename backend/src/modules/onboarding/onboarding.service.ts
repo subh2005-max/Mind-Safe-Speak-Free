@@ -7,13 +7,27 @@ export class OnboardingService {
     userId: string,
     alias: string,
     mascot: MascotId,
-    guidelineAccepted: boolean
+    guidelineAccepted: boolean,
+    avatarKey = 'otter',
+    companionKey: 'mellow' | 'clover' | 'juno' = 'mellow'
   ) {
     if (!guidelineAccepted) {
       throw new ValidationError('You must review and accept the community guidelines to proceed');
     }
 
-    // 1. Create or update profile
+    const acceptedAt = new Date().toISOString();
+
+    // Record acceptance first so a failure cannot mark the profile as eligible for room access.
+    const { error: acceptanceError } = await supabaseAdmin.from('guideline_acceptances').upsert({
+      user_id: userId,
+      version: '1.0.0',
+      accepted_at: acceptedAt
+    }, { onConflict: 'user_id,version' });
+
+    if (acceptanceError) {
+      throw new Error(`Could not record community guideline acceptance: ${acceptanceError.message}`);
+    }
+
     const { data: profile, error: profileError } = await supabaseAdmin
       .from('profiles')
       .upsert(
@@ -21,7 +35,10 @@ export class OnboardingService {
           user_id: userId,
           alias,
           mascot,
-          updated_at: new Date().toISOString()
+          avatar_key: avatarKey,
+          companion_key: companionKey,
+          guidelines_accepted_at: acceptedAt,
+          updated_at: acceptedAt
         },
         { onConflict: 'user_id' }
       )
@@ -29,15 +46,8 @@ export class OnboardingService {
       .single();
 
     if (profileError) {
-      throw new Error(profileError.message);
+      throw new Error(`Could not save onboarding profile: ${profileError.message}`);
     }
-
-    // 2. Record guideline acceptance for compliance tracking
-    await supabaseAdmin.from('guideline_acceptances').insert({
-      user_id: userId,
-      version: '1.0.0',
-      accepted_at: new Date().toISOString()
-    });
 
     return profile;
   }

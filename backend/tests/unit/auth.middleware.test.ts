@@ -13,7 +13,7 @@ describe('Auth Middleware', () => {
     const error = next.mock.calls[0][0];
     expect(error).toBeDefined();
     expect(error.statusCode).toBe(401);
-    expect(error.code).toBe('UNAUTHORIZED');
+    expect(error.code).toBe('AUTH_REQUIRED');
   });
 
   it('rejects requests without Bearer prefix', async () => {

@@ -4,16 +4,19 @@
 -- ============================================================================
 
 -- Seed 4 Official Community Rooms
-INSERT INTO public.rooms (id, name, topic, theme)
+INSERT INTO public.rooms (id, slug, name, topic, description, theme, theme_key)
 VALUES
-    ('calm-waves', 'Calm Waves', 'Anxiety, overwhelm & seeking tranquil ocean breath', 'ocean'),
-    ('study-lamp', 'Study Lamp', 'Academic pressure, exam burnout & quiet study companionship', 'study'),
-    ('campfire-night', 'Campfire Night', 'Late-night insomnia, loneliness & warm crackling comfort', 'campfire'),
-    ('quiet-forest', 'Quiet Forest', 'Deep decompression, gentle presence & sensory calm', 'forest')
+    ('calm-waves', 'calm-waves', 'Calm Waves', 'Anxiety, overwhelm & seeking tranquil ocean breath', 'Anxiety, overwhelm & seeking tranquil ocean breath', 'ocean', 'calm_waves'),
+    ('study-lamp', 'study-lamp', 'Study Lamp', 'Academic pressure, exam burnout & quiet study companionship', 'Academic pressure, exam burnout & quiet study companionship', 'study', 'study_lamp'),
+    ('campfire-night', 'campfire-night', 'Campfire Night', 'Late-night insomnia, loneliness & warm crackling comfort', 'Late-night insomnia, loneliness & warm crackling comfort', 'campfire', 'campfire_night'),
+    ('quiet-forest', 'quiet-forest', 'Quiet Forest', 'Deep decompression, gentle presence & sensory calm', 'Deep decompression, gentle presence & sensory calm', 'forest', 'quiet_forest')
 ON CONFLICT (id) DO UPDATE SET
+    slug = EXCLUDED.slug,
     name = EXCLUDED.name,
     topic = EXCLUDED.topic,
-    theme = EXCLUDED.theme;
+    description = EXCLUDED.description,
+    theme = EXCLUDED.theme,
+    theme_key = EXCLUDED.theme_key;
 
 -- Seed Verified Mental Health Resources
 INSERT INTO public.resources (title, category, description, url, contact_phone, is_featured)

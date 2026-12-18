@@ -7,6 +7,7 @@ import {
   CRISIS_KEYWORDS,
   MOOD_RESPONSES
 } from '../data/mockData';
+import { apiClient, getAuthToken, setAuthToken } from '../services/api';
 
 const AppContext = createContext(null);
 
@@ -105,6 +106,19 @@ export const AppProvider = ({ children }) => {
   const [isGuidelinesModalOpen, setIsGuidelinesModalOpen] = useState(false);
   const [reportTarget, setReportTarget] = useState(null);
   const [toastMessage, setToastMessage] = useState(null);
+  const [remoteConfig, setRemoteConfig] = useState(null);
+
+  // Fetch remote config (helplines, feature flags, rule versions) with safe bundled fallback
+  useEffect(() => {
+    apiClient
+      .getConfig()
+      .then((res) => {
+        if (res?.data) setRemoteConfig(res.data);
+      })
+      .catch(() => {
+        // Offline / backend not running: keep bundled fallback data
+      });
+  }, []);
 
   // Sync state to LocalStorage
   useEffect(() => {
@@ -137,9 +151,17 @@ export const AppProvider = ({ children }) => {
     showToast(`Welcome to your safe sanctuary, ${alias}!`, 'success');
   };
 
-  // Regenerate anonymous alias
-  const regenerateAlias = () => {
-    const newAlias = generateAnonymousAlias();
+  // Regenerate anonymous alias (uses backend /v1/alias/suggest when reachable)
+  const regenerateAlias = async () => {
+    let newAlias = generateAnonymousAlias();
+    try {
+      const res = await apiClient.suggestAlias();
+      if (res?.data?.alias) {
+        newAlias = res.data.alias;
+      }
+    } catch {
+      // Fallback to local generator when offline
+    }
     setState(prev => ({
       ...prev,
       user: {
@@ -184,14 +206,66 @@ export const AppProvider = ({ children }) => {
   };
 
   // Send message to Community Room
-  const sendRoomMessage = (roomId, text) => {
+  const sendRoomMessage = async (roomId, text) => {
     if (!text || !text.trim()) return;
+    const trimmed = text.trim();
+    const clientMsgId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : undefined;
+
+    if (getAuthToken()) {
+      try {
+        const res = await apiClient.postRoomMessage(roomId, trimmed, clientMsgId);
+        const saved = res?.data?.message;
+        if (res?.data?.heldForReview) {
+          showToast('Your message is held for a quick safety review before appearing.', 'info');
+          return;
+        }
+        if (saved) {
+          setState(prev => {
+            const roomMsgs = prev.roomMessages[roomId] || [];
+            return {
+              ...prev,
+              roomMessages: {
+                ...prev.roomMessages,
+                [roomId]: [
+                  ...roomMsgs,
+                  {
+                    id: saved.id,
+                    sender: saved.sender_alias || state.user.alias,
+                    companion: saved.sender_mascot || state.user.companion,
+                    text: saved.content || trimmed,
+                    timestamp: 'Just now',
+                    isMe: true,
+                    likes: 0
+                  }
+                ]
+              }
+            };
+          });
+          return;
+        }
+      } catch (err) {
+        if (err?.code === 'CRISIS_INTERVENTION_ACTIVE') {
+          setIsCrisisModalOpen(true);
+          return;
+        }
+        if (err?.code === 'GUIDELINES_REQUIRED') {
+          setIsGuidelinesModalOpen(true);
+          showToast(err.message, 'info');
+          return;
+        }
+        if (err?.code === 'MUTED' || err?.code === 'MESSAGE_BLOCKED' || err?.code === 'RATE_LIMITED') {
+          showToast(err.message, 'error');
+          return;
+        }
+        // If backend is unreachable, fall through to local prototype behavior
+      }
+    }
 
     const newMessage = {
       id: `msg-${Date.now()}`,
       sender: state.user.alias,
       companion: state.user.companion,
-      text: text.trim(),
+      text: trimmed,
       timestamp: 'Just now',
       isMe: true,
       likes: 0
@@ -252,8 +326,18 @@ export const AppProvider = ({ children }) => {
     setReportTarget(null);
   };
 
-  const submitReport = ({ reason, details }) => {
+  const submitReport = async ({ reason, details }) => {
     if (!reportTarget) return;
+
+    if (getAuthToken() && /^[0-9a-f-]{36}$/i.test(String(reportTarget.id))) {
+      try {
+        await apiClient.reportMessage(reportTarget.id, reason, details);
+      } catch (err) {
+        showToast(err?.message || 'Could not submit report.', 'error');
+        closeReportModal();
+        return;
+      }
+    }
 
     const reportRecord = {
       id: `report-${Date.now()}`,
@@ -316,6 +400,45 @@ export const AppProvider = ({ children }) => {
       }, 500);
 
       return;
+    }
+
+    // Use backend /v1/companion/chat when authenticated
+    if (getAuthToken()) {
+      try {
+        const companionKey = ['mellow', 'clover', 'juno'].includes(state.user.companion)
+          ? state.user.companion
+          : 'mellow';
+        const recentContext = state.aiMessages.slice(-10).map((m) => ({
+          role: m.sender === 'user' ? 'user' : 'companion',
+          text: m.text
+        }));
+        const res = await apiClient.chatWithCompanion({
+          companion: companionKey,
+          message: text.trim(),
+          context: recentContext
+        });
+
+        if (res?.crisis) {
+          setIsCrisisModalOpen(true);
+          return;
+        }
+
+        const aiReply = {
+          id: `ai-${Date.now()}`,
+          sender: 'mellow',
+          text: res.reply || res.data?.reply,
+          tool: res.tool || res.data?.tool || null,
+          timestamp: 'Just now'
+        };
+
+        setState(prev => ({
+          ...prev,
+          aiMessages: [...prev.aiMessages, aiReply]
+        }));
+        return;
+      } catch {
+        // Fall through to local fallback response
+      }
     }
 
     // Contextual Empathetic Response Generation (Frontend Simulation)
@@ -408,7 +531,15 @@ export const AppProvider = ({ children }) => {
   };
 
   // Reset / Clear Data
-  const clearAllLocalData = () => {
+  const clearAllLocalData = async () => {
+    if (getAuthToken()) {
+      try {
+        await apiClient.deleteAccount();
+      } catch {
+        // Continue local cleanup even if offline
+      }
+      setAuthToken(null);
+    }
     localStorage.removeItem(STORAGE_KEY);
     setState({
       user: {
@@ -479,7 +610,8 @@ export const AppProvider = ({ children }) => {
         isGuidelinesModalOpen,
         setIsGuidelinesModalOpen,
         toastMessage,
-        showToast
+        showToast,
+        remoteConfig
       }}
     >
       {children}

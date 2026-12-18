@@ -1,52 +1,35 @@
-# Mind Safe Speak Free — Database Architecture
+# Mind Safe Speak Free — Database Architecture & Security
 
-## 1. Overview
-The database layer is managed by PostgreSQL hosted on Supabase.
-All client access is gated by PostgreSQL Row-Level Security (RLS) policies.
+## 1. Migrations
+Versioned SQL migrations live in `backend/supabase/migrations/`:
+- `001_initial_schema.sql`: Core tables (`profiles`, `rooms`, `room_memberships`, `messages`, `message_reports`, `moderation_actions`, `user_strikes`, `intake_results`, `crisis_events`, `volunteers`, `volunteer_alerts`, `resources`, `user_preferences`, `guideline_acceptances`).
+- `002_design_doc_alignment.sql`: Adds `allowed_domains`, `profiles.companion_key` / `role` / `guidelines_accepted_at` / `avatar_key` / `strikes`, `messages.client_msg_id` unique index, `crisis_alerts`, `companion_traces`, restricted column `GRANT UPDATE` on `profiles`, Realtime publication on `messages`, and `enforce_college_domain()` trigger function.
+- `003_complete_alignment.sql`: Adds `rooms.theme_key` / `slug` / `description`, `profiles.account_status`, `crisis_events.rule_id`, `moderation_actions.message_id`, unique `(message_id, reporter_id)` report constraint, full RLS coverage on all remaining tables, and `public.run_retention_cleanup()`.
 
-```mermaid
-erDiagram
-    auth_users ||--|| profiles : "1:1 Anonymous Identity"
-    auth_users ||--o{ room_memberships : joins
-    auth_users ||--o{ messages : authors
-    auth_users ||--o{ message_reports : reports
-    auth_users ||--o{ user_strikes : receives
-    auth_users ||--o{ intake_results : completes
-    rooms ||--o{ room_memberships : contains
-    rooms ||--o{ messages : contains
-    messages ||--o{ message_reports : targets
-```
+> **Rule**: Never edit an already-applied migration; always add a new numbered migration.
 
----
+## 2. College Email Domain Enforcement
+- **Primary DB check**: `002_design_doc_alignment.sql` defines `public.enforce_college_domain()` checking `public.allowed_domains`.
+- **Supabase Auth note**: Hosted Supabase projects restrict creating triggers directly on `auth.users` without elevated database ownership. Verify in your Supabase SQL Editor whether `CREATE TRIGGER enforce_domain BEFORE INSERT ON auth.users` is permitted; if not, enable a **Supabase `before-user-created` Auth Hook** calling the same domain check, alongside the server-side domain check in `AuthService.requestEmailVerification`.
 
-## 2. Data Privacy & Zero-Trust Separation
+## 3. Row-Level Security (RLS) & Realtime
+- RLS is enabled on **every exposed table** (`001_rls_policies.sql`, `002_design_doc_alignment.sql`, `003_complete_alignment.sql`).
+- `profiles`: Readable by authenticated users (contains no email/college ID). `REVOKE UPDATE` + `GRANT UPDATE (alias, mascot, avatar_key, companion_key)` prevents students from modifying `role`, `strikes`, `is_muted`, `mute_until`, or `account_status`.
+- `messages`: Read-only to clients (`moderation_status = 'pass'` AND `profiles.guidelines_accepted_at IS NOT NULL`). No direct client insert/update/delete policies in production (`002`/`003` rely on API service-role writes; note `001_rls_policies.sql` had an initial `INSERT` policy that can be dropped if restricting purely to API writes). Supabase Realtime broadcasts only rows allowed by the `SELECT` RLS policy (`moderation_status = 'pass'`).
+- `intake_results` & `crisis_alerts`: Readable only by `user_id = auth.uid()` (or moderators for alerts).
+- `companion_traces` & `crisis_events`: Accessible only by admins; never contain message text.
 
-### Real Email vs. Public Anonymous Alias
-- Student emails reside exclusively within the isolated `auth.users` schema.
-- The `profiles` table stores solely the randomized `alias` (e.g. "Peaceful Otter 302") and chosen `mascot`.
-- Foreign keys link to `auth.users(id)`, but email addresses are NEVER queryable by peers.
-
-### Strict Non-Storage Invariants
-1. **No Journal Table**: Journals are strictly local to the student's browser device. No backend endpoint or table exists.
-2. **No AI Companion Chat Storage**: AI companion interactions are ephemeral and stateless. No conversation transcripts are stored.
-3. **No Individual Intake Answers**: Only the computed band (`low`, `moderate`, `high`) and timestamp are stored in `intake_results`.
-4. **No Crisis Message Logging**: In `crisis_events`, only the severity and category are recorded. The message text is NEVER saved.
-
----
-
-## 3. Core Tables
-
-| Table Name | Description | Key Fields |
+## 4. Retention Policy Defaults
+| Data | Retention | Cleanup Mechanism |
 |---|---|---|
-| `profiles` | Anonymous public identity | `user_id`, `alias`, `mascot`, `is_muted`, `mute_until` |
-| `rooms` | 4 official sanctuary rooms | `id`, `name`, `topic`, `theme`, `is_active` |
-| `room_memberships` | Active student room joins | `user_id`, `room_id`, `joined_at` |
-| `messages` | Peer room chat messages | `id`, `room_id`, `sender_alias`, `content`, `moderation_status` |
-| `message_reports` | Confidential flagged reports | `message_id`, `reporter_id`, `reason`, `status` |
-| `user_strikes` | Progressive safety strike logs | `user_id`, `reason`, `action_type`, `created_at` |
-| `intake_results` | Triage band records | `user_id`, `band`, `score`, `evaluated_at` |
-| `crisis_events` | Min-data crisis event audit | `severity`, `category`, `detected_at` |
-| `volunteers` | Peer supporter registrations | `user_id`, `skills`, `status` |
-| `volunteer_alerts` | Staged peer assistance alerts | `requested_by`, `room_id`, `urgency`, `status` |
-| `resources` | Mental health directory | `title`, `category`, `contact_phone`, `url` |
-| `guideline_acceptances`| Compliance audit log | `user_id`, `version`, `accepted_at` |
+| Room messages | Until author deletes or `DELETE /v1/me` | Deleted with account |
+| Reports & mod actions | 90 days after resolution | `public.run_retention_cleanup()` |
+| Crisis alert location (`lat`, `lng`) | `resolved_at + 24 hours` | Cleared by `public.run_retention_cleanup()` |
+| Crisis events (no text) | 12 months | Deleted by `public.run_retention_cleanup()` |
+| AI companion context & journals | On phone only | Cleared on logout / account deletion |
+| Server logs (no message text/PII) | 30 days | Log rotation / host retention |
+
+## 5. Account Deletion (`DELETE /v1/me`)
+1. Removes all student-owned rows across `guideline_acceptances`, `room_memberships`, `user_preferences`, `user_strikes`, `crisis_alerts`, `volunteer_alerts`, `volunteers`, `intake_results`, `companion_traces`, `message_reports`, `messages`, and `profiles`.
+2. Nullifies `crisis_events.user_id` so anonymous aggregate counts remain without user link.
+3. Calls `supabaseAdmin.auth.admin.deleteUser(userId)` to remove the email and Auth identity from `auth.users`.

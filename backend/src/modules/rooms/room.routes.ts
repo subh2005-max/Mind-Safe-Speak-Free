@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { RoomController } from './room.controller.js';
 import { authMiddleware } from '../../middleware/auth.middleware.js';
+import { requireGuidelines } from '../../middleware/guidelines.middleware.js';
 
 const router = Router();
 
 router.get('/', RoomController.list);
-router.get('/:roomId', RoomController.getById);
-router.post('/:roomId/join', authMiddleware, RoomController.join);
+router.get('/:id', RoomController.getById);
+router.post('/:id/join', authMiddleware, requireGuidelines, RoomController.join);
 
 export default router;

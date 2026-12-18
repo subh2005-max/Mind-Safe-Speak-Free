@@ -6,7 +6,7 @@ export class IntakeController {
     try {
       const { responses } = req.body;
       const result = await IntakeService.evaluateAndRecord(req.user!.id, responses);
-      res.status(200).json({ status: 'success', data: result });
+      res.status(200).json({ status: 'success', data: result, request_id: req.requestId });
     } catch (err) {
       next(err);
     }
